@@ -28,7 +28,7 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 import torch
 import torch.nn as nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide, get_tensor_model_parallel_rank
 from vllm.model_executor.layers.linear import (  # noqa
     WEIGHT_LOADER_V2_SUPPORTED,
@@ -634,6 +634,47 @@ class AscendDCPGroupColumnParallelLinear(AscendColumnParallelLinear):
         return out[..., start : start + local_num_heads, :].contiguous()
 
 
+_MOE_SHARED_EXPERT_GATE_SUFFIX = ".shared_expert_gate"
+
+# ``Qwen3NextSparseMoeBlock`` builds its ``hidden -> 1`` shared-expert gate with
+# ``quant_config=None``.  These are the model types that use that block (the
+# Qwen3.5 MTP draft head reuses it and is loaded as its own model, with its own
+# config).
+_MOE_SHARED_EXPERT_GATE_MODEL_TYPES = frozenset({"qwen3_next", "qwen3_5_moe", "qwen3_5_mtp"})
+
+
+def _resolve_moe_shared_expert_gate_quant_config(
+    prefix: str, quant_config: QuantizationConfig | None
+) -> QuantizationConfig | None:
+    """Honor the block quantization config for a MoE shared-expert gate.
+
+    Upstream constructs the gate of ``Qwen3NextSparseMoeBlock`` (Qwen3-Next,
+    Qwen3.5 and Qwen3.5-MoE, plus the Qwen3.5 MTP draft head that reuses it)
+    with ``quant_config=None``.  Checkpoints exported by msmodelslim may still
+    store that projection quantized, and then the module has no
+    ``weight_scale`` / ``weight_offset`` slots for the tensors the checkpoint
+    provides, so loading fails.  Resolve the gate's config the same way its
+    sibling layers do, from the config of the model currently being built (for
+    the MTP head that is the draft config, since it is loaded as its own model
+    with its own ``vllm_config``).
+
+    Passing that config only supplies the missing information: the config still
+    decides per tensor, so a checkpoint that keeps the gate in floating point
+    gets an unquantized linear method exactly as before.  Prefixes that are not
+    a shared-expert gate, model types outside the list above, and callers that
+    already pass a config are returned unchanged.
+    """
+    if quant_config is not None or not prefix.endswith(_MOE_SHARED_EXPERT_GATE_SUFFIX):
+        return quant_config
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None or vllm_config.quant_config is None:
+        return quant_config
+    model_type = getattr(vllm_config.model_config.hf_config, "model_type", None)
+    if model_type not in _MOE_SHARED_EXPERT_GATE_MODEL_TYPES:
+        return quant_config
+    return vllm_config.quant_config
+
+
 class AscendReplicatedLinear(ReplicatedLinear):
     """Ascend Replicated linear layer.
 
@@ -663,6 +704,10 @@ class AscendReplicatedLinear(ReplicatedLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
     ):
+        # The MoE shared-expert gate is built without a quantization config
+        # upstream; fall back to the block's config when the checkpoint stores
+        # that tensor quantized.
+        quant_config = _resolve_moe_shared_expert_gate_quant_config(prefix, quant_config)
         self.custom_op, self.tp_rank, self.tp_size = get_replicated_op(disable_tp, prefix, self)
         # If MergedReplicatedLinear, use output size of each partition.
         if hasattr(self, "output_sizes"):
